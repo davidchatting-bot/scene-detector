@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scene Detector</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.11.3/p5.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/lil-gui@0.19/dist/lil-gui.umd.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #1a1a1a; overflow: hidden; font-family: system-ui, sans-serif; }
+    canvas { display: block; }
+    .lil-gui { --width: 260px; z-index: 100; }
+  </style>
+</head>
+<body>
+<script>
+// -- State --
+let state = 'idle'; // idle, analyzing, done
+let isDragging = false;
+let progress = 0;
+let scenes = [];
+let sceneImages = [];
+let videoEl = null;
+let selectedScene = -1;
+let isPlaying = false;
+let scrollOffset = 0;
+let videoFileName = '';
+
+// -- Settings (controlled by lil-gui) --
+const settings = {
+  threshold: 0.08,
+  sampleFPS: 8,
+  reanalyze: function() {
+    if (videoEl && state === 'done') {
+      scenes = [];
+      sceneImages = [];
+      selectedScene = -1;
+      isPlaying = false;
+      scrollOffset = 0;
+      state = 'analyzing';
+      analyzeVideo();
+    }
+  }
+};
+
+// -- Layout --
+const THUMB_W = 200;
+const THUMB_H = 112;
+const PAD = 12;
+const HEADER_H = 50;
+
+let gui;
+
+function setup() {
+  let cnv = createCanvas(windowWidth, windowHeight);
+  textFont('monospace');
+
+  cnv.elt.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    isDragging = true;
+  });
+  cnv.elt.addEventListener('dragleave', () => {
+    isDragging = false;
+  });
+  cnv.elt.addEventListener('drop', (e) => {
+    e.preventDefault();
+    isDragging = false;
+    let file = e.dataTransfer.files[0];
+    if (file && file.type.startsWith('video/')) {
+      handleVideoFile(file);
+    }
+  });
+
+  // lil-gui controls
+  gui = new lil.GUI();
+  gui.add(settings, 'threshold', 0.01, 0.5, 0.01).name('Sensitivity');
+  gui.add(settings, 'sampleFPS', 2, 30, 1).name('Sample FPS');
+  gui.add(settings, 'reanalyze').name('Re-analyze');
+  gui.hide();
+}
+
+function handleVideoFile(file) {
+  videoFileName = file.name;
+  let url = URL.createObjectURL(file);
+
+  scenes = [];
+  sceneImages = [];
+  selectedScene = -1;
+  isPlaying = false;
+  scrollOffset = 0;
+
+  if (videoEl) {
+    videoEl.remove();
+    videoEl = null;
+  }
+
+  videoEl = createVideo([url]);
+  videoEl.hide();
+  videoEl.volume(0);
+
+  videoEl.elt.onloadedmetadata = () => {
+    state = 'analyzing';
+    gui.show();
+    analyzeVideo();
+  };
+}
+
+async function analyzeVideo() {
+  let vid = videoEl.elt;
+  let duration = vid.duration;
+
+  let w = 200, h = 112;
+  let offscreen = document.createElement('canvas');
+  offscreen.width = w;
+  offscreen.height = h;
+  let ctx = offscreen.getContext('2d', { willReadFrequently: true });
+
+  let prevHist = null;
+  let sceneStart = 0;
+  let step = 1 / settings.sampleFPS;
+
+  scenes = [];
+  sceneImages = [];
+  progress = 0;
+
+  // first frame
+  await seekTo(vid, 0);
+  ctx.drawImage(vid, 0, 0, w, h);
+  let firstThumb = captureThumb(offscreen);
+  prevHist = computeHistogram(ctx.getImageData(0, 0, w, h));
+
+  for (let t = step; t < duration; t += step) {
+    await seekTo(vid, t);
+    ctx.drawImage(vid, 0, 0, w, h);
+
+    let hist = computeHistogram(ctx.getImageData(0, 0, w, h));
+    let diff = histogramDiff(prevHist, hist);
+
+    if (diff > settings.threshold) {
+      scenes.push({ start: sceneStart, end: t });
+      sceneImages.push(firstThumb);
+
+      sceneStart = t;
+      firstThumb = captureThumb(offscreen);
+    }
+
+    prevHist = hist;
+    progress = t / duration;
+
+    // yield to let draw() update
+    if (Math.floor(t * 10) % 2 === 0) {
+      await yieldFrame();
+    }
+  }
+
+  // final scene
+  scenes.push({ start: sceneStart, end: duration });
+  sceneImages.push(firstThumb);
+
+  // load thumbnails as p5 images
+  for (let i = 0; i < scenes.length; i++) {
+    let idx = i;
+    loadImage(sceneImages[idx], (img) => {
+      scenes[idx].thumb = img;
+    });
+  }
+
+  state = 'done';
+  progress = 1;
+}
+
+function captureThumb(canvas) {
+  return canvas.toDataURL('image/jpeg', 0.75);
+}
+
+function seekTo(video, time) {
+  return new Promise(resolve => {
+    video.currentTime = time;
+    video.onseeked = resolve;
+  });
+}
+
+function yieldFrame() {
+  return new Promise(r => requestAnimationFrame(r));
+}
+
+// -- Histogram scene detection --
+
+function computeHistogram(imageData) {
+  let bins = 16;
+  let hist = new Float32Array(bins * 3);
+  let d = imageData.data;
+  let n = d.length / 4;
+
+  for (let i = 0; i < d.length; i += 4) {
+    let rBin = Math.min(Math.floor(d[i] / 256 * bins), bins - 1);
+    let gBin = Math.min(Math.floor(d[i + 1] / 256 * bins), bins - 1);
+    let bBin = Math.min(Math.floor(d[i + 2] / 256 * bins), bins - 1);
+    hist[rBin]++;
+    hist[bins + gBin]++;
+    hist[bins * 2 + bBin]++;
+  }
+
+  // normalize
+  for (let i = 0; i < hist.length; i++) {
+    hist[i] /= n;
+  }
+  return hist;
+}
+
+function histogramDiff(a, b) {
+  // chi-squared distance
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    let sum = a[i] + b[i];
+    if (sum > 0) {
+      diff += ((a[i] - b[i]) * (a[i] - b[i])) / sum;
+    }
+  }
+  return diff / a.length;
+}
+
+// -- Drawing --
+
+function draw() {
+  background(26);
+
+  switch (state) {
+    case 'idle':
+      drawDropZone();
+      break;
+    case 'analyzing':
+      drawProgress();
+      break;
+    case 'done':
+      drawScenes();
+      break;
+  }
+}
+
+function drawDropZone() {
+  push();
+  let cx = width / 2;
+  let cy = height / 2;
+  let bw = 420, bh = 220;
+
+  // border
+  noFill();
+  stroke(isDragging ? color(100, 220, 120) : 80);
+  strokeWeight(isDragging ? 3 : 2);
+  drawingContext.setLineDash([10, 8]);
+  rect(cx - bw / 2, cy - bh / 2, bw, bh, 12);
+  drawingContext.setLineDash([]);
+
+  // text
+  noStroke();
+  fill(isDragging ? color(100, 220, 120) : 160);
+  textAlign(CENTER, CENTER);
+  textSize(22);
+  text('Drop a video file here', cx, cy - 10);
+  fill(100);
+  textSize(13);
+  text('MP4, WebM, MOV', cx, cy + 20);
+  pop();
+}
+
+function drawProgress() {
+  push();
+  let cx = width / 2;
+  let cy = height / 2;
+
+  fill(180);
+  noStroke();
+  textAlign(CENTER, CENTER);
+  textSize(16);
+  text('Analyzing ' + videoFileName, cx, cy - 40);
+
+  textSize(32);
+  fill(100, 220, 120);
+  text(Math.floor(progress * 100) + '%', cx, cy);
+
+  // progress bar
+  let barW = 320, barH = 6;
+  fill(50);
+  rect(cx - barW / 2, cy + 30, barW, barH, 3);
+  fill(100, 220, 120);
+  rect(cx - barW / 2, cy + 30, barW * progress, barH, 3);
+
+  fill(100);
+  textSize(12);
+  text(scenes.length + ' scenes found so far', cx, cy + 55);
+  pop();
+}
+
+function drawScenes() {
+  let previewH = 0;
+
+  // video preview when playing
+  if (selectedScene >= 0 && isPlaying && videoEl) {
+    let vid = videoEl.elt;
+    let scene = scenes[selectedScene];
+
+    if (vid.currentTime >= scene.end - 0.05) {
+      videoEl.pause();
+      isPlaying = false;
+    } else {
+      let aspect = vid.videoWidth / vid.videoHeight;
+      previewH = Math.min(360, height * 0.4);
+      let previewW = previewH * aspect;
+      if (previewW > width - PAD * 2) {
+        previewW = width - PAD * 2;
+        previewH = previewW / aspect;
+      }
+      let px = (width - previewW) / 2;
+      let py = HEADER_H;
+
+      image(videoEl, px, py, previewW, previewH);
+
+      // timecode overlay
+      push();
+      fill(0, 150);
+      noStroke();
+      rect(px, py + previewH - 28, previewW, 28);
+      fill(255);
+      textSize(12);
+      textAlign(LEFT, CENTER);
+      text(
+        'Scene ' + (selectedScene + 1) + '  ' +
+        formatTime(vid.currentTime) + ' / ' + formatTime(scene.end),
+        px + 8, py + previewH - 14
+      );
+      pop();
+
+      previewH += PAD;
+    }
+  }
+
+  // header
+  push();
+  fill(200);
+  noStroke();
+  textSize(14);
+  textAlign(LEFT, CENTER);
+  text(scenes.length + ' scenes  |  ' + videoFileName, PAD, HEADER_H / 2);
+  pop();
+
+  // thumbnail grid
+  let cols = Math.max(1, Math.floor((width - PAD) / (THUMB_W + PAD)));
+  let gridTop = HEADER_H + previewH;
+  let startX = (width - cols * (THUMB_W + PAD) + PAD) / 2;
+
+  let rowH = THUMB_H + 36 + PAD;
+  let totalRows = Math.ceil(scenes.length / cols);
+  let maxScroll = Math.max(0, totalRows * rowH - (height - gridTop) + PAD);
+  scrollOffset = constrain(scrollOffset, 0, maxScroll);
+
+  for (let i = 0; i < scenes.length; i++) {
+    let col = i % cols;
+    let row = Math.floor(i / cols);
+    let x = startX + col * (THUMB_W + PAD);
+    let y = gridTop + row * rowH - scrollOffset;
+
+    // cull off-screen
+    if (y + rowH < gridTop || y > height) continue;
+
+    push();
+    // highlight selected
+    if (i === selectedScene) {
+      stroke(100, 220, 120);
+      strokeWeight(2);
+    } else {
+      noStroke();
+    }
+    fill(40);
+    rect(x, y, THUMB_W, THUMB_H, 4);
+
+    // thumbnail image
+    if (scenes[i].thumb) {
+      image(scenes[i].thumb, x, y, THUMB_W, THUMB_H);
+    }
+
+    // scene number badge
+    fill(0, 160);
+    noStroke();
+    rect(x, y, 32, 20, 4, 0, 4, 0);
+    fill(255);
+    textSize(11);
+    textAlign(CENTER, CENTER);
+    text(i + 1, x + 16, y + 10);
+
+    // timecodes
+    fill(170);
+    noStroke();
+    textSize(11);
+    textAlign(LEFT, TOP);
+    let dur = scenes[i].end - scenes[i].start;
+    text(formatTime(scenes[i].start) + ' \u2192 ' + formatTime(scenes[i].end), x, y + THUMB_H + 4);
+    fill(110);
+    textSize(10);
+    text(dur.toFixed(1) + 's', x, y + THUMB_H + 20);
+    pop();
+  }
+
+  // clip thumbnails above grid area
+  push();
+  noStroke();
+  fill(26);
+  rect(0, 0, width, gridTop);
+
+  // re-draw header on top
+  fill(200);
+  textSize(14);
+  textAlign(LEFT, CENTER);
+  text(scenes.length + ' scenes  |  ' + videoFileName, PAD, HEADER_H / 2);
+  pop();
+
+  // re-draw preview on top if playing
+  if (selectedScene >= 0 && isPlaying && videoEl && previewH > 0) {
+    let vid = videoEl.elt;
+    let aspect = vid.videoWidth / vid.videoHeight;
+    let pH = Math.min(360, height * 0.4);
+    let pW = pH * aspect;
+    if (pW > width - PAD * 2) { pW = width - PAD * 2; pH = pW / aspect; }
+    image(videoEl, (width - pW) / 2, HEADER_H, pW, pH);
+  }
+}
+
+function formatTime(s) {
+  let m = Math.floor(s / 60);
+  let sec = Math.floor(s % 60);
+  let frac = Math.floor((s % 1) * 10);
+  return m + ':' + String(sec).padStart(2, '0') + '.' + frac;
+}
+
+// -- Interaction --
+
+function mouseWheel(event) {
+  if (state === 'done') {
+    scrollOffset += event.delta;
+    return false;
+  }
+}
+
+function mousePressed() {
+  if (state !== 'done') return;
+
+  let cols = Math.max(1, Math.floor((width - PAD) / (THUMB_W + PAD)));
+  let startX = (width - cols * (THUMB_W + PAD) + PAD) / 2;
+
+  let previewH = 0;
+  if (selectedScene >= 0 && isPlaying) {
+    previewH = Math.min(360, height * 0.4) + PAD;
+  }
+  let gridTop = HEADER_H + previewH;
+  let rowH = THUMB_H + 36 + PAD;
+
+  for (let i = 0; i < scenes.length; i++) {
+    let col = i % cols;
+    let row = Math.floor(i / cols);
+    let x = startX + col * (THUMB_W + PAD);
+    let y = gridTop + row * rowH - scrollOffset;
+
+    if (mouseX >= x && mouseX <= x + THUMB_W && mouseY >= y && mouseY <= y + THUMB_H) {
+      playScene(i);
+      return;
+    }
+  }
+}
+
+function playScene(i) {
+  selectedScene = i;
+  isPlaying = false;
+  videoEl.volume(1);
+  videoEl.elt.currentTime = scenes[i].start;
+  videoEl.elt.onseeked = () => {
+    isPlaying = true;
+    videoEl.elt.play();
+  };
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+}
+</script>
+</body>
+</html>
